@@ -91,7 +91,9 @@ internal class KeyboardEngine(
     private val models = HashMap<String, SpatialDecoder>()
     private var word: TypingWord? = null
     private var editor: EditorInfo? = null
-    private var ordinaryField = false
+    private var editorField = EditorField.of(0, 0)
+    // Autocorrect, tap correction and double-space period: on in Keyboard settings and allowed by the field.
+    private val autocorrects get() = feedback.autocorrect && editorField.corrects
     private var prefix = ""
     private var expectedCaret = -1
     private data class Undo(val language: String, val original: String, val replacement: String)
@@ -137,19 +139,8 @@ internal class KeyboardEngine(
     fun startInput(attribute: EditorInfo) {
         edited()
         editor = attribute
-        val kind = attribute.inputType and InputType.TYPE_MASK_CLASS
-        val variation = attribute.inputType and InputType.TYPE_MASK_VARIATION
-        secure = when (kind) {
-            InputType.TYPE_CLASS_TEXT -> variation in setOf(InputType.TYPE_TEXT_VARIATION_PASSWORD,
-                InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD, InputType.TYPE_TEXT_VARIATION_WEB_PASSWORD)
-            InputType.TYPE_CLASS_NUMBER -> variation == InputType.TYPE_NUMBER_VARIATION_PASSWORD
-            else -> false
-        }
-        ordinaryField = kind == InputType.TYPE_CLASS_TEXT && !secure &&
-            attribute.imeOptions and EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING == 0 &&
-            variation !in setOf(InputType.TYPE_TEXT_VARIATION_URI, InputType.TYPE_TEXT_VARIATION_EMAIL_ADDRESS,
-                InputType.TYPE_TEXT_VARIATION_WEB_EMAIL_ADDRESS, InputType.TYPE_TEXT_VARIATION_FILTER) &&
-            attribute.inputType and (InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS or InputType.TYPE_TEXT_FLAG_AUTO_COMPLETE) == 0
+        editorField = EditorField.of(attribute.inputType, attribute.imeOptions)
+        secure = editorField.secure
         resetTyping(); word = null; clearSpaces(); forgetSwipe()
         pad = Pad.of(attribute.inputType)
         symbols = pad != null
@@ -269,13 +260,13 @@ internal class KeyboardEngine(
         val language = typing ?: layoutLanguage().layoutCode
         val standIn = typing == null
         val active = word
-        if (ordinaryField && keepWord && active != null && active.standIn == standIn && active.decoder.model.language == language &&
+        if (editorField.suggests && keepWord && active != null && active.standIn == standIn && active.decoder.model.language == language &&
             active.spatial == feedback.spatial && active.token.isNotEmpty() && endsWith(prefix + active.token)) {
             active.addsCapitals = feedback.autoCapitalize
             showPlane(); showSuggestions(active); return
         }
         resetTyping()
-        word = if (ordinaryField) {
+        word = if (editorField.suggests) {
             try {
                 TypingWord(models.getOrPut(language) { loadDecoder(language).also(::loadPersonal) }, feedback.spatial)
                     .also {
@@ -296,7 +287,7 @@ internal class KeyboardEngine(
         if (w != null && w.token.isNotEmpty()) {
             surface?.suggestions(Suggestion.withEmoji(w.strip(autocorrect = false), emojiFor(w)))
             // A stand-in's strip already is the finished one: nothing there changes after the pause.
-            if (!feedback.autocorrect || w.standIn || !canEndWord()) return
+            if (!autocorrects || w.standIn || !canEndWord()) return
             val token = w.token
             pendingChip = Runnable {
                 pendingChip = null
@@ -349,7 +340,7 @@ internal class KeyboardEngine(
      * while autocorrect is on in an ordinary text field on the letters page, and never with caps lock. */
     fun likelierLetter(hit: Char, near: Map<Char, Double>, keys: Collection<Char>): Char {
         val w = word ?: return hit
-        if (w.standIn || near.isEmpty() || symbols || shift.locked || !feedback.autocorrect || !target.connected) return hit
+        if (w.standIn || near.isEmpty() || symbols || shift.locked || !autocorrects || !target.connected) return hit
         return w.likelierKey(before(), hit, near, keys)
     }
     /** Shift as the keys show it: letters type capitals while it is on or held. */
@@ -432,7 +423,7 @@ internal class KeyboardEngine(
             // The text after the cursor already separates the picked word: space has nothing to add.
             heldAnchor != null && heldAnchor == b -> { clearSpaces(); showPredictions(b); return }
             pickedAnchor != null && pickedAnchor == b -> { clearSpaces(); spaceAnchor = b; spaceAt = now; showPredictions(b); return }
-            word != null && spaceAnchor == b && now - spaceAt <= SpaceRules.DOUBLE_SPACE_MS && SpaceRules.periodFits(b) -> {
+            word != null && editorField.corrects && spaceAnchor == b && now - spaceAt <= SpaceRules.DOUBLE_SPACE_MS && SpaceRules.periodFits(b) -> {
                 clearSpaces()
                 if (replace(" ", ". ")) { resetTyping(); showPredictions(before()); inputDone(); return }
             }
@@ -446,7 +437,7 @@ internal class KeyboardEngine(
             // Your text replacements first, whatever autocorrect is set to; they never offer an undo.
             val swap = w.textReplacement(b)
             if (swap != null && replace(swap.original, swap.replacement + " ")) { resetTyping(); afterSpace(now); return }
-            if (feedback.autocorrect && old.isNotEmpty() && endsWith(prefix + old)) {
+            if (autocorrects && old.isNotEmpty() && endsWith(prefix + old)) {
                 val fix = w.finish(' ', point, grid)
                 if (fix != null && !feedback.blocked(lang, fix.original, fix.replacement) && replace(fix.original, fix.replacement + " ")) {
                     cancelChip()
@@ -483,7 +474,7 @@ internal class KeyboardEngine(
         if (mark && w != null && !symbols && canEndWord() && !afterSwipe) {
             val swap = w.textReplacement(text)
             if (swap != null && replace(swap.original, swap.replacement + value)) { resetTyping(); showPredictions(before()); inputDone(); return }
-            if (feedback.autocorrect && w.token.isNotEmpty() && endsWith(prefix + w.token)) {
+            if (autocorrects && w.token.isNotEmpty() && endsWith(prefix + w.token)) {
                 val fix = w.finish(value[0])
                 if (fix != null && !feedback.blocked(w.decoder.model.language, fix.original, fix.replacement) &&
                     replace(fix.original, fix.replacement + value)) { resetTyping(); showPredictions(before()); inputDone(); return }
@@ -508,10 +499,16 @@ internal class KeyboardEngine(
         val track = w != null && w.token.isNotEmpty() && endsWith(prefix + w.token)
         val selected = (selStart >= 0 && selEnd >= 0 && selStart != selEnd) ||
             (!secure && target.selected()?.isNotEmpty() == true)
+        val text = if (secure) null else target.before(32)
         if (selected) { target.commit(""); resetTyping() }
-        else {
+        // As LatinIME: a field with no text class (Termux, Termux:X11), an unknown cursor, or nothing before the
+        // cursor gets a key event. Terminals apply only that (Termux ignores deleteSurroundingTextInCodePoints),
+        // and apps that clear a chip or an attachment on delete listen for it.
+        else if (editorField.keyEvents || selStart < 0 || selEnd < 0 || (selStart == 0 && selEnd == 0) || (!secure && text.isNullOrEmpty())) {
+            target.sendKey(KeyEvent.KEYCODE_DEL); resetTyping()
+        } else {
             // A whole character as people see it: 👍🏽, a flag or a family is one, as on Gboard.
-            val cluster = if (track || secure) 1 else DeleteSlide.lastCharacter(target.before(32).orEmpty())
+            val cluster = if (track || secure) 1 else DeleteSlide.lastCharacter(text.orEmpty())
             // Drop the letter before the editor does: an editor in Hex's own process reports the new
             // selection during the delete call, and that report must find the word already shorter.
             if (track) { w!!.pop(); if (expectedCaret >= 0) expectedCaret-- }
@@ -533,7 +530,7 @@ internal class KeyboardEngine(
         if (info?.actionLabel != null && (info.imeOptions and EditorInfo.IME_FLAG_NO_ENTER_ACTION) == 0 &&
             target.performEditorAction(info.actionId)) return
         if (!target.defaultEditorAction()) {
-            if (editor?.inputType == InputType.TYPE_NULL) target.sendKey(KeyEvent.KEYCODE_ENTER)
+            if (editorField.keyEvents) target.sendKey(KeyEvent.KEYCODE_ENTER)
             else type("\n")
         }
     }
@@ -609,7 +606,7 @@ internal class KeyboardEngine(
     /** Puts back what an autocorrection replaced, with its space, if it is still right before the cursor. */
     private fun revert(last: Undo): Boolean {
         if (!endsWith(last.replacement + " ") || !replace(last.replacement + " ", last.original)) return false
-        feedback.undo(last.language, last.original, last.replacement)
+        if (editorField.learns) feedback.undo(last.language, last.original, last.replacement)
         val typed = last.original.substringAfterLast(' ')
         prefix = before().dropLast(typed.length).takeLast(40); word?.restored(typed, prefix)
         if (expectedCaret >= 0) expectedCaret += last.original.length - last.replacement.length - 1
